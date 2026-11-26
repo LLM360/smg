@@ -1036,7 +1036,11 @@ impl KvEventMonitor {
         let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
 
         match indexer.apply_stored(worker_id, &blocks, parent_seq_hash, worker_blocks) {
-            Ok(()) => orphan_skips.record_apply_success(),
+            // A zero-block store returns `Ok(())` before any parent
+            // resolution, so it proves no tracking. Letting it flip the phase
+            // would classify later rebuild skips as steady.
+            Ok(()) if !blocks.is_empty() => orphan_skips.record_apply_success(),
+            Ok(()) => {}
             Err(error @ (ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound)) => {
                 // Skipping is the designed safe behavior on a handled path:
                 // re-rooting an orphan from a live-only cold start would put a
@@ -1080,7 +1084,7 @@ impl KvEventMonitor {
                             worker_not_tracked = aggregate.worker_not_tracked,
                             parent_not_found = aggregate.parent_not_found,
                             "Skipped {} orphan KV store events with unknown parents \
-                             in 60s window; stream epoch rebuilding",
+                             in the last aggregation window (at least 60s); stream epoch rebuilding",
                             aggregate.count
                         ),
                         OrphanSkipPhase::Steady => warn!(
@@ -1090,7 +1094,7 @@ impl KvEventMonitor {
                             worker_not_tracked = aggregate.worker_not_tracked,
                             parent_not_found = aggregate.parent_not_found,
                             "Skipped {} orphan KV store events with unknown parents \
-                             in 60s window; steady-phase unknown-parent drift",
+                             in the last aggregation window (at least 60s); steady-phase unknown-parent drift",
                             aggregate.count
                         ),
                     }
@@ -1440,6 +1444,53 @@ mod tests {
         // only consumes its first-instance notice and opens its own window.
         assert!(lone_steady.first_instance);
         assert!(lone_steady.window_aggregate.is_none());
+    }
+
+    #[test]
+    fn test_orphan_skip_tracker_zero_block_store_keeps_rebuild_phase() {
+        // A zero-block store returns `Ok(())` before any parent resolution, so
+        // it must not move the epoch from rebuild to steady.
+        let indexer = PositionalIndexer::new(64);
+        let worker_url = "http://w-zero:8000";
+        let worker_id = indexer.intern_worker(worker_url).unwrap();
+        let mut worker_blocks = WorkerBlockMap::default();
+        let mut orphan_skips = OrphanSkipTracker::default();
+        let mut last_seq = 0;
+        let mut seen_batch = false;
+
+        let empty_store = KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: Vec::new(),
+                parent_block_hash: None,
+            })),
+        };
+        let applied = KvEventMonitor::process_batch(
+            &event_batch(1, vec![empty_store]),
+            worker_url,
+            worker_id,
+            &indexer,
+            &mut worker_blocks,
+            &mut last_seq,
+            &mut seen_batch,
+            &mut orphan_skips,
+            &mut |_| {},
+        );
+        assert_eq!(applied, BatchResult::Applied);
+        assert_eq!(orphan_skips.phase, OrphanSkipPhase::Rebuild);
+
+        // The next skip still belongs to rebuild, so its aggregate is INFO.
+        let t0 = Instant::now();
+        let first = orphan_skips.record_skip(&ApplyError::ParentBlockNotFound, t0);
+        assert!(first.first_instance);
+        let closed = orphan_skips.record_skip(
+            &ApplyError::ParentBlockNotFound,
+            t0 + ORPHAN_SKIP_WINDOW + Duration::from_secs(1),
+        );
+        assert_eq!(
+            closed.window_aggregate.map(|a| a.phase),
+            Some(OrphanSkipPhase::Rebuild)
+        );
     }
 
     // -----------------------------------------------------------------------
