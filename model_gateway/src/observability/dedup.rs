@@ -1,7 +1,7 @@
 //! Log deduplication for repeated signatures inside a fixed tumbling window.
 //!
 //! [`DedupLayer`] wraps the local fmt layers (stdout and optional file) so
-//! that repeated logs from one callsite emit the first instance immediately
+//! that repeated logs from one log site emit the first instance immediately
 //! and then at most one count summary per window
 //! (`repeated N=<count> times in the last minute`). ERROR events, events from
 //! the state-change allowlist (worker health, monitor, circuit breaker), and
@@ -21,6 +21,7 @@ use tracing::{
     metadata::Kind,
     span, Event, Level, Metadata, Subscriber,
 };
+use tracing_log::NormalizeEvent;
 use tracing_subscriber::layer::{Context, Layer};
 
 /// Fixed tumbling window length for deduplication (one minute).
@@ -29,6 +30,11 @@ const DEDUP_WINDOW: Duration = Duration::from_secs(60);
 /// Target of the dedup summary events. Events with this target are exempt
 /// from deduplication so a summary is never suppressed by its own layer.
 pub const SUMMARY_TARGET: &str = "smg::log_dedup";
+
+/// Target of the cache routing evidence that `SMG_CACHE_TRACE=1` turns on.
+/// Each line is the record of one dispatch, all from one callsite, so these
+/// events are exempt from deduplication.
+const EVIDENCE_TARGET: &str = "smg::cache_trace";
 
 /// Modules whose warnings signal state changes (worker health checks,
 /// circuit-breaker transitions, monitor lag rebuilds). Warnings from these
@@ -43,12 +49,13 @@ const STATE_CHANGE_ALLOWLIST: &[&str] = &[
 ];
 
 /// True when an event with this target and level is subject to dedup.
-/// ERROR events, the summary target, and allowlisted targets are exempt.
+/// ERROR events, the summary and evidence targets, and allowlisted targets are
+/// exempt.
 fn is_dedup_eligible(target: &str, level: Level) -> bool {
     if level == Level::ERROR {
         return false;
     }
-    if target == SUMMARY_TARGET {
+    if target == SUMMARY_TARGET || target == EVIDENCE_TARGET {
         return false;
     }
     !STATE_CHANGE_ALLOWLIST.iter().any(|allowed| {
@@ -57,6 +64,19 @@ fn is_dedup_eligible(target: &str, level: Level) -> bool {
                 .strip_prefix(allowed)
                 .is_some_and(|rest| rest.starts_with("::"))
     })
+}
+
+/// One log site. A `tracing` event has a callsite of its own. A `log` record
+/// reaches the layer through one callsite that all records of its level share,
+/// so its file and line (its target when it has no file) tell the sites apart.
+type Signature = (Identifier, Option<(String, Option<u32>)>);
+
+fn signature(event: &Event<'_>) -> Signature {
+    let log_site = event.normalized_metadata().map(|record| {
+        let place = record.file().unwrap_or_else(|| record.target());
+        (place.to_string(), record.line())
+    });
+    (event.metadata().callsite(), log_site)
 }
 
 /// Result of recording one event observation against the dedup state.
@@ -276,14 +296,14 @@ fn emit_summary<S: Subscriber>(
 /// callsite interest caching, span context, and any sibling layer (OTEL)
 /// are unchanged for every other path.
 ///
-/// State is one mutex-guarded map keyed by callsite, bounded by the
-/// compile-time set of event callsites in the workspace; it cannot grow
-/// with traffic volume. Window rollover is lazy: a signature whose repeats
+/// State is one mutex-guarded map keyed by [`Signature`], bounded by the
+/// compile-time set of log sites in the binary; it cannot grow with traffic
+/// volume. Window rollover is lazy: a signature whose repeats
 /// stop emits its tail summary at its next event (no background thread in
 /// the logging path).
 pub struct DedupLayer<S> {
     inner: Vec<Box<dyn Layer<S> + Send + Sync + 'static>>,
-    state: Mutex<DedupState<Identifier>>,
+    state: Mutex<DedupState<Signature>>,
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -314,12 +334,12 @@ impl<S> DedupLayer<S> {
     }
 
     fn classify(&self, event: &Event<'_>) -> Decision {
-        let metadata = event.metadata();
+        let key = signature(event);
         let now = (self.now)();
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .record(metadata.callsite(), now, || extract_message(event))
+            .record(key, now, || extract_message(event))
     }
 }
 
@@ -353,7 +373,9 @@ impl<S: Subscriber> Layer<S> for DedupLayer<S> {
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let metadata = event.metadata();
+        // A `log` record carries its own target, file and line.
+        let normalized = event.normalized_metadata();
+        let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
         if !is_dedup_eligible(metadata.target(), *metadata.level()) {
             self.inner.on_event(event, ctx);
             return;
@@ -536,6 +558,11 @@ mod tests {
         #[test]
         fn summary_target_never_suppressed() {
             assert!(!is_dedup_eligible(SUMMARY_TARGET, Level::WARN));
+        }
+
+        #[test]
+        fn cache_routing_evidence_is_never_suppressed() {
+            assert!(!is_dedup_eligible(EVIDENCE_TARGET, Level::INFO));
         }
 
         /// Guarding test for the state-change allowlist: each entry names
@@ -746,6 +773,29 @@ mod tests {
             });
             let events = recorder.events();
             assert_eq!(events.len(), 5);
+        }
+
+        #[test]
+        fn log_records_keep_one_window_for_each_log_site() {
+            let clock = ManualClock::new();
+            let recorder = Recorder::default();
+            let subscriber = dedup_subscriber(&clock, &recorder);
+            with_default(subscriber, || {
+                // Every `log` record of one level shares one tracing callsite.
+                for line in [10, 20, 10] {
+                    tracing_log::format_trace(
+                        &tracing_log::log::Record::builder()
+                            .level(tracing_log::log::Level::Warn)
+                            .target("smg::dependency")
+                            .file(Some("dependency.rs"))
+                            .line(Some(line))
+                            .args(format_args!("warning from one dependency"))
+                            .build(),
+                    )
+                    .unwrap();
+                }
+            });
+            assert_eq!(recorder.events().len(), 2, "one pass for each log site");
         }
 
         #[test]
