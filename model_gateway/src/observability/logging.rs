@@ -41,6 +41,7 @@ use tracing_subscriber::{
 };
 
 use super::{
+    dedup::DedupLayer,
     log_format::{JsonLine, SpanFields, TextFields, TextLine, UtcSeconds},
     otel_trace::get_otel_layer_at,
 };
@@ -697,6 +698,11 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
             }
         }
     }
+
+    // The local fmt layers sit inside the dedup wrapper: a repeated callsite
+    // writes its first instance in a one-minute window, then one count
+    // summary. The log filter stays in front, and the OTEL layer outside.
+    let layers = vec![DedupLayer::new(layers).boxed()];
 
     let otel_layer: Option<FilterLayer> = otel_layer_config
         .filter(|otel_layer_config| otel_layer_config.enable_trace)
