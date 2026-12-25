@@ -1,6 +1,7 @@
 //! Observability utilities for logging, metrics, and tracing.
 
 pub mod events;
+pub mod dedup;
 pub mod gauge_histogram;
 pub mod inflight_tracker;
 pub mod logging;
