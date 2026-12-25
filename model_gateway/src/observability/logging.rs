@@ -13,6 +13,7 @@ use tracing_subscriber::{
 };
 
 use super::otel_trace::get_otel_layer;
+use super::dedup::DedupLayer;
 use crate::config::TraceConfig;
 
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -140,7 +141,7 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
         EnvFilter::new(filter_string)
     });
 
-    let mut layers = Vec::with_capacity(3);
+    let mut fmt_layers = Vec::with_capacity(2);
 
     let stdout_layer = tracing_subscriber::fmt::layer()
         .with_ansi(config.colorize)
@@ -154,7 +155,7 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
         stdout_layer.boxed()
     };
 
-    layers.push(stdout_layer);
+    fmt_layers.push(stdout_layer);
 
     let mut file_guard = None;
 
@@ -191,8 +192,10 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
             file_layer.boxed()
         };
 
-        layers.push(file_layer);
+        fmt_layers.push(file_layer);
     }
+
+    let mut layers = vec![DedupLayer::new(fmt_layers).boxed()];
 
     if let Some(otel_layer_config) = &otel_layer_config {
         if otel_layer_config.enable_trace {
